@@ -1,0 +1,6 @@
+.deps/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/quotes/*.txt
+.git/

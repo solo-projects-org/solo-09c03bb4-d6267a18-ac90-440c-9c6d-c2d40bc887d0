@@ -1,0 +1,22 @@
+services:
+  citecheck:
+    build: .
+    image: citecheck:1.0.0
+    ports:
+      - "8000:8000"
+    environment:
+      CITECHECK_TEXTBOOK_DIR: /data/textbook
+      CITECHECK_QUOTE_DIR: /data/quotes
+      CITECHECK_MAX_EVENT_BYTES: "4096"
+      CITECHECK_MAX_QUOTE_BUFFER_BYTES: "8192"
+    volumes:
+      - ./data/textbook:/data/textbook:ro
+      - quote-data:/data/quotes
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  quote-data:
