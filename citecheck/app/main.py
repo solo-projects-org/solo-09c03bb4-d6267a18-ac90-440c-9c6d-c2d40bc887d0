@@ -6,7 +6,9 @@ cite tool_call，逐条与本地教材原文核对。
 """
 from __future__ import annotations
 
+import io
 import json
+import tempfile
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -14,11 +16,18 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .args_parser import ArgumentsError, IncrementalArgumentsParser
 from .compare import compare_quote
 from .config import Settings, get_settings
+from .cutter import (
+    CutError,
+    CutPlanner,
+    CutRequestError,
+    normalize_share_sids,
+    render_cut_sse,
+)
 from .quote_sink import QuoteBufferOverflow, QuoteSink
 from .sse_parser import IncrementalSSEParser, SSEEventTooLarge
 from .textbook import is_known_sid, segment_path
@@ -233,6 +242,18 @@ def _build_app(settings: Settings) -> FastAPI:
     async def health() -> dict:
         return {"status": "ok"}
 
+    @app.get("/")
+    async def root() -> dict:
+        return {
+            "service": "citecheck",
+            "endpoints": [
+                "GET /health",
+                "GET /segments",
+                "POST /verify  (raw text/event-stream SSE)",
+                "POST /cut?sids=S1,S2  (cut shareable regression SSE; alias /extract)",
+            ],
+        }
+
     @app.get("/segments")
     async def list_segments() -> dict:
         ensure_dirs()
@@ -243,6 +264,201 @@ def _build_app(settings: Settings) -> FastAPI:
     @app.post("/verify")
     async def verify(request: Request) -> JSONResponse:
         return await process_stream(request, settings)
+
+    def sids_from_request(request: Request) -> frozenset[str]:
+        """从 query（sids/sid/segments，逗号或重复参数）与请求头解析名单。"""
+        raw: list[str] = []
+        for key in (
+            "sids",
+            "sid",
+            "share_sids",
+            "share-sids",
+            "sid_list",
+            "segments",
+        ):
+            raw.extend(request.query_params.getlist(key))
+        for header_name in (
+            "x-share-sids",
+            "x-shareable-sids",
+            "x-sids",
+            "x-segments",
+        ):
+            value = request.headers.get(header_name)
+            if value:
+                raw.append(value)
+        if not raw:
+            raise CutRequestError(
+                "missing_share_sids",
+                "缺少可共享段号名单：请通过 ?sids=S1,S2（或重复 sids 参数、"
+                "X-Share-Sids 头、JSON 体的 sids 字段）提供",
+            )
+        return normalize_share_sids(raw)
+
+    def cut_error_response(exc: CutError | CutRequestError) -> JSONResponse:
+        body = {
+            "status": "cut_failed",
+            "reason": exc.code,
+            "error": exc.message,
+        }
+        details = getattr(exc, "details", None)
+        if details:
+            body["details"] = details
+        return JSONResponse(status_code=exc.status_code, content=body)
+
+    def cut_stream_response(source, plan) -> StreamingResponse:
+        def generate():
+            try:
+                yield from render_cut_sse(source, plan, settings.max_event_bytes)
+            finally:
+                # SpooledTemporaryFile 关闭即删除假脱机临时文件；BytesIO 无害
+                try:
+                    source.close()
+                except OSError:
+                    pass
+
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Cut-Selected-Calls": str(plan.selected_count),
+                "X-Cut-New-Indices": ",".join(str(i) for i in plan.new_index.values()),
+            },
+        )
+
+    @app.post("/cut", summary="按可共享段号名单裁剪 SSE 回归样本")
+    @app.post("/extract", include_in_schema=False)
+    async def cut_sample(request: Request):
+        """裁剪接口：请求体为现有单 choice cite SSE（可任意字节切分）。
+
+        共享段号名单通过 ``?sids=S1,S2``（也支持重复 ``sids``/``sid``
+        参数、``X-Share-Sids`` 头）传入；或 ``application/json`` 信封
+        ``{"sids": ["S1"], "sse": "<原始 SSE 文本>"}``。
+
+        成功返回 ``text/event-stream``：仅含参数合法且 sid 在名单内的调用
+        （保留 id 与 arguments 原分片、原事件分组与顺序，index 按原序从 0
+        连续重编号）以及 tool_calls 结束事件与 [DONE]，可直接 POST 给
+        ``/verify``。前置条件不满足时返回 JSON 原因，不返回样本。
+        """
+        content_type = (
+            request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        )
+
+        if content_type == "application/json":
+            try:
+                envelope = json.loads(await request.body())
+            except (ValueError, UnicodeDecodeError) as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "cut_failed",
+                        "reason": "invalid_json_envelope",
+                        "error": f"JSON 请求体不是合法 JSON：{exc}",
+                    },
+                )
+            if not isinstance(envelope, dict):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "cut_failed",
+                        "reason": "invalid_json_envelope",
+                        "error": "JSON 信封必须是对象",
+                    },
+                )
+            sids_value = envelope.get(
+                "sids",
+                envelope.get(
+                    "share_sids",
+                    envelope.get(
+                        "share-sids",
+                        envelope.get(
+                            "sid_list",
+                            envelope.get(
+                                "shareable_sids",
+                                envelope.get("segments", envelope.get("allowlist")),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            try:
+                share = normalize_share_sids(sids_value)
+            except CutRequestError as exc:
+                return cut_error_response(exc)
+
+            sse_text = envelope.get(
+                "sse",
+                envelope.get(
+                    "sse_text",
+                    envelope.get(
+                        "sse_data",
+                        envelope.get(
+                            "stream",
+                            envelope.get(
+                                "data",
+                                envelope.get("content", envelope.get("body")),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            if not isinstance(sse_text, str):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "cut_failed",
+                        "reason": "missing_sse",
+                        "error": "JSON 信封需要字符串字段 sse（原始 SSE 文本）",
+                    },
+                )
+
+            source = io.BytesIO(sse_text.encode("utf-8"))
+            planner = CutPlanner(settings.max_event_bytes)
+            try:
+                planner.feed(source.getvalue())
+                plan = planner.finalize(share)
+            except SSEEventTooLarge as exc:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "status": "stream_error",
+                        "error": f"event_too_large: {exc}",
+                    },
+                )
+            except (CutRequestError, CutError) as exc:
+                return cut_error_response(exc)
+            return cut_stream_response(source, plan)
+
+        # 原始 SSE 模式：名单来自 query/header
+        try:
+            share = sids_from_request(request)
+        except CutRequestError as exc:
+            return cut_error_response(exc)
+
+        # 原始字节假脱机到磁盘：决策趟与导出趟各解析一次，内存中不累积
+        # 任何调用的 arguments 片段（每调用跨事件暂存合计为 0 <= 8 KiB）。
+        spool = tempfile.SpooledTemporaryFile(max_size=64 * 1024)
+        planner = CutPlanner(settings.max_event_bytes)
+        try:
+            async for chunk in request.stream():
+                spool.write(chunk)
+                planner.feed(chunk)
+            plan = planner.finalize(share)
+        except SSEEventTooLarge as exc:
+            spool.close()
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "status": "stream_error",
+                    "error": f"event_too_large: {exc}",
+                },
+            )
+        except (CutRequestError, CutError) as exc:
+            spool.close()
+            return cut_error_response(exc)
+
+        spool.seek(0)
+        return cut_stream_response(spool, plan)
 
     return app
 
